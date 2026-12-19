@@ -1,40 +1,111 @@
-name: Build Doyxgen
+#---------------------------------------------------------------------------
+# This workflow builds doxygen for Linux (x86_64 or arm64) for use by
+# wxPython's build. Each build is a bzip2-compressed doxygen binary named
+# doxygen-<version>-linux-<arch>.bz2. With release_tag set, the build is
+# uploaded to that release of this repo, which must already exist.
+#
+# Ubuntu 22.04 is used, the oldest hosted runner, to keep the glibc version
+# the binaries need as low as possible.
+#---------------------------------------------------------------------------
+
+name: Build Doxygen
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Doxygen version to build
+        description: 'Doxygen version to build, e.g. 1.9.1'
+        type: string
         required: true
+      arch:
+        description: 'Architecture to build'
+        type: choice
+        options:
+          - x86_64
+          - arm64
+        default: x86_64
+      release_tag:
+        description: 'Existing release of this repo to upload the build to (leave empty to not upload)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+#---------------------------------------------------------------------------
 
 jobs:
   build-doxygen:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+    env:
+      VERSION: ${{ inputs.version }}
+      NAME: doxygen-${{ inputs.version }}-linux-${{ inputs.arch }}
 
     steps:
+      - name: Check release
+        if: inputs.release_tag != ''
+        env:
+          TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null; then
+              echo "::error::Release $TAG does not exist; create it before running this workflow"
+              exit 1
+          fi
+
       - name: Install dependencies
         run: |
+          sudo apt-get update
           sudo apt-get -y install bison flex
 
       - name: Download & extract source code
         run: |
-          tag="Release_$(echo ${{ github.event.inputs.version }} | sed 's/\./_/g')"
-          wget https://github.com/doxygen/doxygen/releases/download/$tag/doxygen-${{ github.event.inputs.version }}.src.tar.gz
-          tar -xf doxygen*.src.tar.gz
+          tag="Release_${VERSION//./_}"
+          wget -q "https://github.com/doxygen/doxygen/releases/download/$tag/doxygen-$VERSION.src.tar.gz"
+          tar -xf "doxygen-$VERSION.src.tar.gz"
 
       - name: Build doxygen
         run: |
-          cd doxygen-${{ github.event.inputs.version }}
-          mkdir build
-          cd build
-          cmake -G "Unix Makefiles" ..
-          make -j4
-          cp -p bin/doxygen ../../doxygen-${{ github.event.inputs.version }}-linux
-          cd ../..
-          bzip2 doxygen-${{ github.event.inputs.version }}-linux
+          cmake -S "doxygen-$VERSION" -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(nproc)"
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - name: Package
+        run: |
+          mkdir dist
+          cp -p build/bin/doxygen "dist/$NAME"
+          file "dist/$NAME"
+          "dist/$NAME" --version
+          ldd "dist/$NAME"
+
+          # wxPython's build checks the SHA256 of the uncompressed binary
+          (cd dist && sha256sum "$NAME" > "$NAME.sha256")
+          cat "dist/$NAME.sha256"
+          bzip2 "dist/$NAME"
+
+      - name: Save build as job artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: doxygen-${{ github.event.inputs.version }}-linux
-          path: doxygen-${{ github.event.inputs.version }}-linux.bz2
+          name: ${{ env.NAME }}
+          path: dist
+
+      - name: Attest build provenance
+        if: inputs.release_tag != ''
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/${{ env.NAME }}.bz2
+
+      - name: Upload to release
+        if: inputs.release_tag != ''
+        env:
+          TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" "dist/$NAME.bz2" "dist/$NAME.sha256" \
+              --repo "$GITHUB_REPOSITORY"
